@@ -6,6 +6,7 @@ import (
 
 	cacophonyconfig "github.com/TheCacophonyProject/go-config/internal/cacophony-config"
 	cacophonyconfigsync "github.com/TheCacophonyProject/go-config/internal/cacophony-config-sync"
+	remoteaccess "github.com/TheCacophonyProject/go-config/internal/remote-access"
 	"github.com/TheCacophonyProject/go-utils/logging"
 )
 
@@ -34,6 +35,8 @@ func runMain() error {
 		err = cacophonyconfigsync.Run(args, version)
 	case "config":
 		err = cacophonyconfig.Run(args, version)
+	case "remote-access":
+		err = remoteaccess.Run(args, version)
 	default:
 		err = fmt.Errorf("unknown subcommand: %s", sub)
 	}

@@ -6,6 +6,7 @@ set -e
 # Format is "service.name:true" or "service.name:false".
 SERVICES_TO_MANAGE=(
     "cacophony-config-sync.service:true"
+    "cacophony-remote-access.service:true"
 )
 
 # Extract just the service names for the check

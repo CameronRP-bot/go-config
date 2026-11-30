@@ -39,6 +39,10 @@ nfpms:
         dst: /usr/bin/cacophony-config
       - src: _release/cacophony-config-sync
         dst: /usr/bin/cacophony-config-sync
+      - src: _release/cacophony-remote-access
+        dst: /usr/bin/cacophony-remote-access
+      - src: _release/cacophony-remote-access.service
+        dst: /etc/systemd/system/cacophony-remote-access.service
     scripts:
       postinstall: "_release/postinstall.sh"
 
