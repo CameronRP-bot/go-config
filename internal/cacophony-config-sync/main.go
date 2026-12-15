@@ -147,6 +147,22 @@ func oneOf(values ...string) func(any) error {
 	}
 }
 
+// durationString validates a duration the API gives as a string like "30s".
+func durationString(value any) error {
+	s, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("expected a duration string, got %T", value)
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	if d < 0 {
+		return fmt.Errorf("duration can't be negative")
+	}
+	return nil
+}
+
 // speciesConfidences validates species with the confidence needed for each, as
 // the API gives them, a map of species names to whole numbers from 0 to 100.
 func speciesConfidences(value any) error {
@@ -190,6 +206,34 @@ func trapToAPI(conf any, settings map[string]any) {
 		}
 		settings[apiKey] = species
 	}
+}
+
+// commsModes are the comms outputs as the API names them.
+var commsModes = []string{config.CommsOutTrapControl, config.CommsOutSimple, config.CommsOutJSONOut, config.CommsOutAtESL}
+
+// commsFromAPI clears the species list the API leaves out, since the API replaces the whole
+// comms section when it is changed.
+func commsFromAPI(settings map[string]any) {
+	if _, ok := settings["target-species"]; !ok {
+		settings["target-species"] = map[string]any{}
+	}
+}
+
+// commsToAPI adjusts the comms settings for the API:
+//   - mode is "trap-control" if the config still uses its old name, "uart".
+//   - target is never nil, so an empty species list isn't omitted.
+//   - powerUpDuration is a string, like "10s".
+func commsToAPI(conf any, settings map[string]any) {
+	comms := conf.(*config.Comms)
+	if mode := config.NormaliseCommsOut(comms.CommsOut); mode != comms.CommsOut {
+		settings["mode"] = mode
+	}
+	species := comms.TargetSpecies
+	if species == nil {
+		species = map[string]int32{}
+	}
+	settings["target"] = species
+	settings["powerUpDuration"] = comms.PowerUpDuration.String()
 }
 
 // Sections is a slice of Section
@@ -311,15 +355,59 @@ var ConfigSections = Sections{
 		ToAPI:   batteryToAPI,
 	},
 	{
+		Name:   "comms",
+		Key:    config.CommsKey,
+		Config: &config.Comms{},
+		Mappings: []Mapping{
+			{
+				APIKey:    "enabled",
+				ConfigKey: "Enable",
+				MapKey:    "enable",
+			},
+			{
+				APIKey:    "mode",
+				ConfigKey: "CommsOut",
+				MapKey:    "comms-out",
+				Validate:  oneOf(commsModes...),
+			},
+			{
+				APIKey:    "target",
+				ConfigKey: "TargetSpecies",
+				MapKey:    "target-species",
+				Validate:  speciesConfidences,
+			},
+			{
+				APIKey:    "bluetooth",
+				ConfigKey: "Bluetooth",
+				MapKey:    "bluetooth",
+			},
+			{
+				APIKey:    "powerOutput",
+				ConfigKey: "PowerOutput",
+				MapKey:    "power-output",
+				Validate:  oneOf("on", "off", "comms-only"),
+			},
+			{
+				APIKey:    "powerUpDuration",
+				ConfigKey: "PowerUpDuration",
+				MapKey:    "power-up-duration",
+				Validate:  durationString,
+			},
+			{
+				APIKey:    "updated",
+				ConfigKey: "Updated",
+				MapKey:    "updated",
+				Converter: stringToTimeConverter,
+			},
+		},
+		FromAPI: commsFromAPI,
+		ToAPI:   commsToAPI,
+	},
+	{
 		Name:   "trap",
 		Key:    config.TrapKey,
 		Config: &config.Trap{},
 		Mappings: []Mapping{
-			{
-				APIKey:    "enabled",
-				ConfigKey: "Enabled",
-				MapKey:    "enabled",
-			},
 			{
 				APIKey:    "defaultState",
 				ConfigKey: "DefaultState",
@@ -751,10 +839,52 @@ func (s *SyncService) updateConfig(settings map[string]any) error {
 		}
 	}
 
+	if _, ok := settings[config.CommsKey]; ok {
+		s.applyCommsRules()
+	}
+
 	if err := s.config.Write(); err != nil {
 		return fmt.Errorf("failed to write config: %v", err)
 	}
 	return nil
+}
+
+// applyCommsRules updates the other sections that the comms settings depend on, as managementd
+// does when comms is changed there:
+//   - thermal-motion's run-classifier and postprocess are set to what the comms output needs.
+//   - If the output doesn't work in low power mode and the camera is set to low power mode,
+//     thermal-recorder's instant-classify is turned on, which puts thermal-recorder in medium
+//     power mode.
+//
+// It only changes the in-memory config; the caller writes it.
+func (s *SyncService) applyCommsRules() {
+	comms := config.DefaultComms()
+	if err := s.config.Unmarshal(config.CommsKey, &comms); err != nil {
+		log.Errorf("Failed to read comms to apply its rules: %v", err)
+		return
+	}
+	runClassifier, postProcess := config.ThermalMotionForComms(comms.Enable, comms.CommsOut)
+	log.Infof("Comms enabled %v, output %q: setting thermal-motion run-classifier %v, postprocess %v", comms.Enable, comms.CommsOut, runClassifier, postProcess)
+	err := s.config.SetFromMap(config.ThermalMotionKey, map[string]any{"run-classifier": runClassifier, "postprocess": postProcess}, false)
+	if err != nil {
+		log.Errorf("Failed to set thermal-motion for comms: %v", err)
+	}
+
+	if !config.NeedsMediumPower(comms.Enable, comms.CommsOut) {
+		return
+	}
+	recorder := config.DefaultThermalRecorder()
+	if err := s.config.Unmarshal(config.ThermalRecorderKey, &recorder); err != nil {
+		log.Errorf("Failed to read thermal-recorder to apply comms rules: %v", err)
+		return
+	}
+	if !recorder.UseLowPowerMode || recorder.InstantClassify {
+		return
+	}
+	log.Info("Comms needs medium power: switching thermal-recorder from low power to medium power mode")
+	if err := s.config.SetFromMap(config.ThermalRecorderKey, map[string]any{"instant-classify": true}, false); err != nil {
+		log.Errorf("Failed to set thermal-recorder for comms: %v", err)
+	}
 }
 
 func (s *SyncService) uploadSettingsToAPI(settings map[string]any) (map[string]any, error) {

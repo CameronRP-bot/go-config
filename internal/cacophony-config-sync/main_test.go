@@ -594,7 +594,6 @@ protect-duration = "1h"
 updated = `+older+`
 `, map[string]any{
 		"trap": map[string]any{
-			"enabled":      true,
 			"defaultState": "safe",
 			"target":       map[string]any{"possum": 80, "cat": 75},
 			"protect":      map[string]any{"kiwi": 80},
@@ -603,7 +602,6 @@ updated = `+older+`
 	})
 	require.NoError(t, s.sync())
 	trap := unmarshalSection[config.Trap](t, s, config.TrapKey)
-	assert.True(t, trap.Enabled)
 	assert.Equal(t, config.TrapSafe, trap.DefaultState)
 	assert.Equal(t, map[string]int32{"possum": 80, "cat": 75}, trap.TargetSpecies)
 	assert.Equal(t, map[string]int32{"kiwi": 80}, trap.ProtectSpecies)
@@ -611,14 +609,12 @@ updated = `+older+`
 
 	// A species is removed, and the protect list left out, which clears it.
 	api.settings["trap"] = map[string]any{
-		"enabled":      false,
 		"defaultState": "armed",
 		"target":       map[string]any{"possum": 80},
 		"updated":      time.Now().Add(time.Hour).Format(time.RFC3339Nano),
 	}
 	require.NoError(t, s.sync())
 	trap = unmarshalSection[config.Trap](t, s, config.TrapKey)
-	assert.False(t, trap.Enabled)
 	assert.Equal(t, config.TrapArmed, trap.DefaultState)
 	assert.Equal(t, map[string]int32{"possum": 80}, trap.TargetSpecies)
 	assert.Empty(t, trap.ProtectSpecies)
@@ -630,17 +626,15 @@ updated = `+older+`
 func TestSyncTrapToPortal(t *testing.T) {
 	s, api := newSyncService(t, `
 [trap]
-enabled = true
 default-state = "safe"
 target-species = {possum = 80, rodent = 60}
 config = {cage_doors = 2}
 updated = `+newer+`
 `, map[string]any{
-		"trap": map[string]any{"enabled": false, "target": map[string]any{"cat": 80}, "updated": older},
+		"trap": map[string]any{"target": map[string]any{"cat": 80}, "updated": older},
 	})
 	require.NoError(t, s.sync())
 	assert.Equal(t, map[string]any{
-		"enabled":      true,
 		"defaultState": "safe",
 		"target":       map[string]any{"possum": float64(80), "rodent": float64(60)},
 		// The API requires both lists, so an empty one is sent too.
@@ -649,15 +643,13 @@ updated = `+newer+`
 	}, api.uploaded["trap"])
 	assert.Equal(t, api.uploaded["trap"], api.settings["trap"])
 
-	// Just enabled on the device, with the default state.
+	// Just the time on the device, with the default state.
 	s, api = newSyncService(t, `
 [trap]
-enabled = true
 updated = `+newer+`
 `, nil)
 	require.NoError(t, s.sync())
 	assert.Equal(t, map[string]any{
-		"enabled":      true,
 		"defaultState": "armed",
 		"target":       map[string]any{},
 		"protect":      map[string]any{},
@@ -668,7 +660,6 @@ updated = `+newer+`
 func TestSyncIgnoresInvalidAPITrapSettings(t *testing.T) {
 	deviceConfig := `
 [trap]
-enabled = true
 default-state = "safe"
 target-species = {possum = 80}
 updated = ` + older + `
@@ -683,13 +674,11 @@ updated = ` + older + `
 		"trap and protect":    {"target": map[string]any{"kiwi": 80}, "protect": map[string]any{"kiwi": 80}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			invalid["enabled"] = false
 			invalid["updated"] = newer
 			s, _ := newSyncService(t, deviceConfig, map[string]any{"trap": invalid})
 			require.NoError(t, s.sync())
 
 			trap := unmarshalSection[config.Trap](t, s, config.TrapKey)
-			assert.True(t, trap.Enabled)
 			assert.Equal(t, config.TrapSafe, trap.DefaultState)
 			assert.Equal(t, map[string]int32{"possum": 80}, trap.TargetSpecies)
 			assert.Empty(t, trap.ProtectSpecies)
@@ -787,14 +776,146 @@ func TestSameSettings(t *testing.T) {
 	trap := ConfigSections[len(ConfigSections)-1]
 	require.Equal(t, "trap", trap.Name)
 	device := map[string]any{
-		"enabled": true, "defaultState": "safe",
-		"target": map[string]int32{"possum": 80}, "protect": map[string]int32{},
+		"defaultState": "safe",
+		"target":       map[string]int32{"possum": 80}, "protect": map[string]int32{},
 	}
 	// From the API, as JSON.
-	same := map[string]any{"enabled": true, "default-state": "safe", "target-species": map[string]any{"possum": 80.0}, "protect-species": map[string]any{}}
+	same := map[string]any{"default-state": "safe", "target-species": map[string]any{"possum": 80.0}, "protect-species": map[string]any{}}
 	assert.True(t, sameSettings(trap, same, device))
 	// Only what the API gives is compared.
-	assert.True(t, sameSettings(trap, map[string]any{"enabled": true}, device))
+	assert.True(t, sameSettings(trap, map[string]any{"default-state": "safe"}, device))
 	assert.False(t, sameSettings(trap, map[string]any{"target-species": map[string]any{"possum": 70.0}}, device))
-	assert.False(t, sameSettings(trap, map[string]any{"enabled": false}, device))
+	assert.False(t, sameSettings(trap, map[string]any{"default-state": "armed"}, device))
+}
+
+func TestSyncCommsFromPortal(t *testing.T) {
+	// The portal enables comms with the trap-control output and sets every comms field.
+	// Syncing should:
+	//   - copy all the fields to the device's config.
+	//   - turn on thermal-motion's run-classifier, but not postprocess, which only at-esl needs.
+	//   - turn on thermal-recorder's instant-classify, since it is in low power mode and
+	//     trap-control doesn't work in low power mode.
+	s, _ := newSyncService(t, `
+[comms]
+enable = false
+updated = `+older+`
+
+[thermal-recorder]
+use-low-power-mode = true
+`, map[string]any{
+		"comms": map[string]any{
+			"enabled":         true,
+			"mode":            "trap-control",
+			"target":          map[string]any{"possum": 80},
+			"bluetooth":       false,
+			"powerOutput":     "comms-only",
+			"powerUpDuration": "45s",
+			"updated":         newer,
+		},
+	})
+	require.NoError(t, s.sync())
+	comms := unmarshalSection[config.Comms](t, s, config.CommsKey)
+	assert.True(t, comms.Enable)
+	assert.Equal(t, "trap-control", comms.CommsOut)
+	assert.Equal(t, map[string]int32{"possum": 80}, comms.TargetSpecies)
+	assert.Equal(t, "comms-only", comms.PowerOutput)
+	assert.Equal(t, 45*time.Second, comms.PowerUpDuration)
+	motion := unmarshalSection[config.ThermalMotion](t, s, config.ThermalMotionKey)
+	assert.True(t, motion.RunClassifier)
+	assert.False(t, motion.PostProcess)
+	recorder := unmarshalSection[config.ThermalRecorder](t, s, config.ThermalRecorderKey)
+	assert.True(t, recorder.UseLowPowerMode)
+	assert.True(t, recorder.InstantClassify, "medium power")
+
+	// at-esl postprocesses, and works in low power.
+	s, _ = newSyncService(t, `
+[comms]
+updated = `+older+`
+
+[thermal-recorder]
+use-low-power-mode = true
+`, map[string]any{
+		"comms": map[string]any{"enabled": true, "mode": "at-esl", "updated": newer},
+	})
+	require.NoError(t, s.sync())
+	motion = unmarshalSection[config.ThermalMotion](t, s, config.ThermalMotionKey)
+	assert.True(t, motion.RunClassifier)
+	assert.True(t, motion.PostProcess)
+	assert.False(t, unmarshalSection[config.ThermalRecorder](t, s, config.ThermalRecorderKey).InstantClassify)
+
+	// Disabled on the portal, with the species list left out, which clears it.
+	s, _ = newSyncService(t, `
+[comms]
+enable = true
+comms-out = "at-esl"
+target-species = {cat = 50}
+updated = `+older+`
+
+[thermal-motion]
+run-classifier = true
+postprocess = true
+`, map[string]any{
+		"comms": map[string]any{"enabled": false, "mode": "at-esl", "updated": newer},
+	})
+	require.NoError(t, s.sync())
+	comms = unmarshalSection[config.Comms](t, s, config.CommsKey)
+	assert.False(t, comms.Enable)
+	assert.Empty(t, comms.TargetSpecies)
+	motion = unmarshalSection[config.ThermalMotion](t, s, config.ThermalMotionKey)
+	assert.False(t, motion.RunClassifier)
+	assert.False(t, motion.PostProcess)
+}
+
+func TestSyncCommsToPortal(t *testing.T) {
+	s, api := newSyncService(t, `
+[comms]
+enable = true
+comms-out = "uart"
+target-species = {possum = 80}
+power-output = "on"
+power-up-duration = "30s"
+updated = `+newer+`
+`, map[string]any{
+		"comms": map[string]any{"enabled": false, "updated": older},
+	})
+	require.NoError(t, s.sync())
+	assert.Equal(t, map[string]any{
+		"enabled": true,
+		// Sidekick's uart is trap-control.
+		"mode":            "trap-control",
+		"target":          map[string]any{"possum": float64(80)},
+		"powerOutput":     "on",
+		"powerUpDuration": "30s",
+		"bluetooth":       false,
+		"updated":         "2025-06-01T00:00:00.123Z",
+	}, api.uploaded["comms"])
+}
+
+func TestSyncIgnoresInvalidAPICommsSettings(t *testing.T) {
+	deviceConfig := `
+[comms]
+enable = true
+comms-out = "simple"
+target-species = {possum = 80}
+updated = ` + older + `
+`
+	for name, invalid := range map[string]map[string]any{
+		"mode":              {"mode": "carrier-pigeon"},
+		"power output":      {"powerOutput": "sometimes"},
+		"duration":          {"powerUpDuration": "soon"},
+		"negative duration": {"powerUpDuration": "-1s"},
+		"confidence":        {"target": map[string]any{"possum": 101}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid["enabled"] = false
+			invalid["updated"] = newer
+			s, _ := newSyncService(t, deviceConfig, map[string]any{"comms": invalid})
+			require.NoError(t, s.sync())
+
+			comms := unmarshalSection[config.Comms](t, s, config.CommsKey)
+			assert.True(t, comms.Enable)
+			assert.Equal(t, "simple", comms.CommsOut)
+			assert.Equal(t, map[string]int32{"possum": 80}, comms.TargetSpecies)
+		})
+	}
 }
