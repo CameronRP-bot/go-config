@@ -35,9 +35,6 @@ func init() {
 
 // Trap is how comms acts on classifications to control a trap, whichever output it uses.
 type Trap struct {
-	// Enabled turns acting on classifications on, as set on the web portal. It only has
-	// an effect when comms is enabled too.
-	Enabled bool `mapstructure:"enabled"`
 	// DefaultState is TrapArmed or TrapSafe, with TrapArmed when it's empty.
 	DefaultState string `mapstructure:"default-state"`
 	// TargetSpecies are the species to trap, with the confidence needed for each.

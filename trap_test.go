@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 func TestTrapValidate(t *testing.T) {
 	assert.NoError(t, trapValidateFunc(DefaultTrap()))
 	// Just some of the keys, as when setting part of the section.
-	assert.NoError(t, trapValidateFunc(map[string]any{"enabled": true}))
+	assert.NoError(t, trapValidateFunc(map[string]any{"default-state": TrapSafe}))
 	assert.NoError(t, trapValidateFunc(map[string]any{
 		"default-state":   TrapSafe,
 		"target-species":  map[string]any{"possum": 80},
@@ -45,7 +46,6 @@ func TestSetTrap(t *testing.T) {
 	require.NoError(t, conf.SetFromMap(TrapKey, map[string]any{"config": `{"cage_doors": 2}`}, false))
 	require.NoError(t, conf.SetMultipleSections(map[string]any{
 		"trap": map[string]any{
-			"enabled":        true,
 			"target-species": map[string]any{"possum": 80, "cat": 80},
 		},
 	}))
@@ -60,7 +60,6 @@ func TestSetTrap(t *testing.T) {
 	// Readers start from the defaults, for what the config leaves out.
 	trap := DefaultTrap()
 	require.NoError(t, conf.Unmarshal(TrapKey, &trap))
-	assert.True(t, trap.Enabled)
 	assert.Equal(t, TrapSafe, trap.DefaultState)
 	// Species maps are replaced, not added to.
 	assert.Equal(t, map[string]int32{"possum": 70}, trap.TargetSpecies)
@@ -89,4 +88,81 @@ func TestTrapSettingsNotInComms(t *testing.T) {
 	for _, key := range []string{"trap-enabled-by-default", "trap-species", "trap-duration", "protect-species", "protect-duration"} {
 		assert.Error(t, conf.SetFromMap(CommsKey, map[string]any{key: "1m"}, false), key)
 	}
+}
+
+const legacyCommsConfig = `
+[comms]
+enable = true
+comms-out = "%s"
+trap-enabled-by-default = false
+trap-duration = "5m"
+
+[comms.trap-species]
+possum = 80
+
+[comms.protect-species]
+kiwi = 90
+`
+
+func migrate(t *testing.T, commsOut string) (Comms, Trap) {
+	newFsWithConfig(t, strings.Replace(legacyCommsConfig, "%s", commsOut, 1))
+	conf, err := New(DefaultConfigDir)
+	require.NoError(t, err)
+	migrated, err := conf.MigrateLegacyComms()
+	require.NoError(t, err)
+	assert.True(t, migrated)
+
+	// Written, so that a later read has them.
+	conf, err = New(DefaultConfigDir)
+	require.NoError(t, err)
+	comms, trap := DefaultComms(), DefaultTrap()
+	require.NoError(t, conf.Unmarshal(CommsKey, &comms))
+	require.NoError(t, conf.Unmarshal(TrapKey, &trap))
+	migrated, err = conf.MigrateLegacyComms()
+	require.NoError(t, err)
+	assert.False(t, migrated, "nothing left to migrate")
+	return comms, trap
+}
+
+func TestMigrateLegacyCommsForATrap(t *testing.T) {
+	comms, trap := migrate(t, "simple")
+	assert.Nil(t, comms.TargetSpecies)
+	assert.True(t, comms.Enable)
+	assert.Equal(t, map[string]int32{"possum": 80}, trap.TargetSpecies)
+	assert.Equal(t, map[string]int32{"kiwi": 90}, trap.ProtectSpecies)
+	assert.Equal(t, TrapSafe, trap.DefaultState)
+	assert.Equal(t, 5*time.Minute, trap.TrapDuration)
+}
+
+func TestMigrateLegacyCommsRenamesUART(t *testing.T) {
+	comms, _ := migrate(t, "uart")
+	assert.Equal(t, CommsOutTrapControl, comms.CommsOut)
+}
+
+func TestMigrateLegacyCommsForATESL(t *testing.T) {
+	comms, trap := migrate(t, CommsOutAtESL)
+	assert.Equal(t, map[string]int32{"possum": 80}, comms.TargetSpecies)
+	assert.Nil(t, trap.TargetSpecies)
+	assert.Equal(t, map[string]int32{"kiwi": 90}, trap.ProtectSpecies)
+}
+
+func TestMigrateLegacyCommsLeavesTrapSettingsBe(t *testing.T) {
+	newFsWithConfig(t, "[comms]\ncomms-out = \"simple\"\n[comms.trap-species]\npossum = 80\n[trap]\ndefault-state = \"armed\"\n[trap.target-species]\ncat = 50\n")
+	conf, err := New(DefaultConfigDir)
+	require.NoError(t, err)
+	_, err = conf.MigrateLegacyComms()
+	require.NoError(t, err)
+	trap := DefaultTrap()
+	require.NoError(t, conf.Unmarshal(TrapKey, &trap))
+	assert.Equal(t, map[string]int32{"cat": 50}, trap.TargetSpecies)
+}
+
+func TestCommsTargetSpecies(t *testing.T) {
+	defer newFs(t, "")()
+	conf, err := New(DefaultConfigDir)
+	require.NoError(t, err)
+	require.NoError(t, conf.SetFromMap(CommsKey, map[string]any{"target-species": map[string]any{"cat": 70}}, false))
+	comms := DefaultComms()
+	require.NoError(t, conf.Unmarshal(CommsKey, &comms))
+	assert.Equal(t, map[string]int32{"cat": 70}, comms.TargetSpecies)
 }
