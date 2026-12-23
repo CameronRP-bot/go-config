@@ -24,7 +24,7 @@ require (
 
 require (
 	github.com/TheCacophonyProject/go-utils v0.1.3
-	github.com/TheCacophonyProject/modemd v1.15.1
+	github.com/TheCacophonyProject/modemd v1.19.0
 	github.com/rjeczalik/notify v0.9.3
 )
 
